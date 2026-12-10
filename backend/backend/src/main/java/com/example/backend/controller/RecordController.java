@@ -15,6 +15,10 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.math.BigDecimal;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,41 +42,148 @@ public class RecordController {
         this.currentUser = currentUser;
     }
 
-    @GetMapping
-    public Dtos.SearchResult list(@PathVariable Long datasetId,
-                                  @RequestParam(defaultValue = "") String q,
-                                  @RequestParam(required = false) String column,
-                                  @RequestParam(required = false) String sort,
-                                  @RequestParam(defaultValue = "asc") String dir,
-                                  @RequestParam(defaultValue = "0") int page,
-                                  @RequestParam(defaultValue = "25") int size) {
+    private static final int MAX_FILTERS = 20;
+
+    @PostMapping("/search")
+    public Dtos.SearchResult search(@PathVariable Long datasetId, @RequestBody Dtos.RecordQuery req) {
         currentUser.getOwnedDataset(datasetId);
 
-        String term = q.trim();
-        int safeSize = Math.min(Math.max(size, 1), 100);
-        int safePage = Math.max(page, 0);
+        String term = req.q() == null ? "" : req.q().trim();
+        int size = Math.min(Math.max(req.size() == null ? 25 : req.size(), 1), 100);
+        int page = Math.max(req.page() == null ? 0 : req.page(), 0);
+
+        Map<String, DatasetColumn> byName = new LinkedHashMap<>();
+        for (DatasetColumn c : columns.findByDatasetIdOrderBySortOrder(datasetId)) {
+            byName.put(c.getName(), c);
+        }
 
         String searchPath = null;
-        if (!term.isEmpty() && column != null && !column.isBlank()) {
-            searchPath = jsonPath(column);
+        if (!term.isEmpty() && req.column() != null && !req.column().isBlank()) {
+            searchPath = jsonPath(req.column());
         }
 
         String sortPath = null;
         FieldType sortType = FieldType.TEXT;
-        if (sort != null && !sort.isBlank()) {
-            for (DatasetColumn c : columns.findByDatasetIdOrderBySortOrder(datasetId)) {
-                if (c.getName().equals(sort)) {
-                    sortPath = jsonPath(sort);
-                    sortType = c.getDataType();
-                    break;
+        DatasetColumn sortColumn = req.sort() == null ? null : byName.get(req.sort());
+        if (sortColumn != null) {
+            sortPath = jsonPath(sortColumn.getName());
+            sortType = sortColumn.getDataType();
+        }
+
+        RecordQueryService.Page result = query.find(datasetId, term, searchPath,
+                toFilters(byName, req.filters()), sortPath, sortType,
+                "desc".equalsIgnoreCase(req.dir()), page, size);
+        return new Dtos.SearchResult(result.total(),
+                result.records().stream().map(RecordController::toDto).toList());
+    }
+
+    /** Checks every filter against the dataset's real columns and types. Blank filters are ignored. */
+    private static List<RecordQueryService.Filter> toFilters(Map<String, DatasetColumn> byName,
+                                                             List<Dtos.FilterSpec> specs) {
+        List<RecordQueryService.Filter> out = new ArrayList<>();
+        if (specs == null) {
+            return out;
+        }
+        if (specs.size() > MAX_FILTERS) {
+            throw badRequest("Too many filters (maximum " + MAX_FILTERS + ")");
+        }
+        for (Dtos.FilterSpec s : specs) {
+            if (s == null) {
+                continue;
+            }
+            DatasetColumn col = s.column() == null ? null : byName.get(s.column());
+            if (col == null) {
+                throw badRequest("Unknown column in filter: " + s.column());
+            }
+            String op = s.op() == null ? "" : s.op();
+            String v = s.value() == null ? "" : s.value().trim();
+            String v2 = s.value2() == null ? "" : s.value2().trim();
+            String path = jsonPath(col.getName());
+
+            if (op.equals("empty")) {
+                out.add(new RecordQueryService.Filter(path, RecordQueryService.Kind.EMPTY, null, null));
+                continue;
+            }
+            if (op.equals("not_empty")) {
+                out.add(new RecordQueryService.Filter(path, RecordQueryService.Kind.NOT_EMPTY, null, null));
+                continue;
+            }
+
+            switch (col.getDataType()) {
+                case TEXT -> {
+                    RecordQueryService.Kind kind = switch (op) {
+                        case "contains" -> RecordQueryService.Kind.CONTAINS;
+                        case "equals" -> RecordQueryService.Kind.EQUALS;
+                        case "starts_with" -> RecordQueryService.Kind.STARTS_WITH;
+                        default -> throw wrongOp(op, col);
+                    };
+                    if (!v.isEmpty()) {
+                        out.add(new RecordQueryService.Filter(path, kind, v, null));
+                    }
+                }
+                case NUMBER -> {
+                    if (!op.equals("range")) {
+                        throw wrongOp(op, col);
+                    }
+                    if (!v.isEmpty() || !v2.isEmpty()) {
+                        out.add(new RecordQueryService.Filter(path, RecordQueryService.Kind.NUMBER_RANGE,
+                                parseDecimal(v, col), parseDecimal(v2, col)));
+                    }
+                }
+                case DATE -> {
+                    if (!op.equals("range")) {
+                        throw wrongOp(op, col);
+                    }
+                    if (!v.isEmpty() || !v2.isEmpty()) {
+                        out.add(new RecordQueryService.Filter(path, RecordQueryService.Kind.DATE_RANGE,
+                                parseDate(v), parseDate(v2)));
+                    }
+                }
+                case BOOLEAN -> {
+                    if (!op.equals("is")) {
+                        throw wrongOp(op, col);
+                    }
+                    if (!v.isEmpty()) {
+                        if (!v.equalsIgnoreCase("true") && !v.equalsIgnoreCase("false")) {
+                            throw badRequest("Choose true or false for column \"" + col.getName() + "\"");
+                        }
+                        out.add(new RecordQueryService.Filter(path, RecordQueryService.Kind.BOOLEAN,
+                                v.equalsIgnoreCase("true"), null));
+                    }
                 }
             }
         }
+        return out;
+    }
 
-        RecordQueryService.Page result = query.find(datasetId, term, searchPath, sortPath,
-                sortType, "desc".equalsIgnoreCase(dir), safePage, safeSize);
-        return new Dtos.SearchResult(result.total(),
-                result.records().stream().map(RecordController::toDto).toList());
+    private static BigDecimal parseDecimal(String v, DatasetColumn col) {
+        if (v.isEmpty()) {
+            return null;
+        }
+        if (!v.matches("-?\\d{1,20}(\\.\\d{1,20})?")) {
+            throw badRequest("\"" + v + "\" is not a valid number for column \"" + col.getName() + "\"");
+        }
+        return new BigDecimal(v);
+    }
+
+    private static String parseDate(String v) {
+        if (v.isEmpty()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(v).toString();
+        } catch (DateTimeException e) {
+            throw badRequest("Dates must look like 2024-03-01");
+        }
+    }
+
+    private static ResponseStatusException wrongOp(String op, DatasetColumn col) {
+        return badRequest("\"" + op + "\" cannot be used on the " + col.getDataType().name().toLowerCase()
+                + " column \"" + col.getName() + "\"");
+    }
+
+    private static ResponseStatusException badRequest(String message) {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
     }
 
     @PostMapping

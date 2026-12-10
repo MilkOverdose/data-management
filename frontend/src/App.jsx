@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import './App.css'
 import { ImportView, HistoryView } from './ImportView'
 import AccountPage from './AccountPage'
+import SummaryView from './SummaryView'
 import { apiFetch } from './api'
 import { useAuth } from './AuthContext'
 
@@ -68,7 +69,8 @@ export default function App() {
 
     function openDataset(id) {
         setSelectedId(id)
-        setView('data')
+        // stay on the summary tab while switching datasets
+        setView((v) => (v === 'summary' ? 'summary' : 'data'))
     }
 
     function handleImported(datasetId) {
@@ -89,6 +91,14 @@ export default function App() {
                         Import file
                     </button>
                     <button
+                        className={view === 'summary' ? 'navbtn active' : 'navbtn'}
+                        onClick={() => setView('summary')}
+                        disabled={!dataset}
+                        title={dataset ? '' : 'Select a dataset first'}
+                    >
+                        Data summary
+                    </button>
+                    <button
                         className={view === 'history' ? 'navbtn active' : 'navbtn'}
                         onClick={() => setView('history')}
                     >
@@ -101,7 +111,7 @@ export default function App() {
                     {datasets.map((d) => (
                         <li key={d.id}>
                             <button
-                                className={d.id === selectedId && view === 'data' ? 'dataset active' : 'dataset'}
+                                className={d.id === selectedId && (view === 'data' || view === 'summary') ? 'dataset active' : 'dataset'}
                                 onClick={() => openDataset(d.id)}
                             >
                                 <span>{d.name}</span>
@@ -140,6 +150,14 @@ export default function App() {
                 {view === 'import' && <ImportView onImported={handleImported} setError={setError} />}
                 {view === 'history' && <HistoryView setError={setError} />}
                 {view === 'account' && <AccountPage />}
+                {view === 'summary' && dataset && (
+                    <SummaryView
+                        key={dataset.id}
+                        dataset={dataset}
+                        onBack={() => setView('data')}
+                        setError={setError}
+                    />
+                )}
                 {view === 'data' &&
                     (dataset ? (
                         <DatasetView
@@ -152,6 +170,118 @@ export default function App() {
                         <p>Create a dataset or import a file to get started.</p>
                     ))}
             </main>
+        </div>
+    )
+}
+
+// ----- filters -----
+const OPS = {
+    TEXT: [
+        ['contains', 'contains'],
+        ['equals', 'equals'],
+        ['starts_with', 'starts with'],
+        ['empty', 'is empty'],
+        ['not_empty', 'is not empty'],
+    ],
+    NUMBER: [
+        ['range', 'between'],
+        ['empty', 'is empty'],
+        ['not_empty', 'is not empty'],
+    ],
+    DATE: [
+        ['range', 'between'],
+        ['empty', 'is empty'],
+        ['not_empty', 'is not empty'],
+    ],
+    BOOLEAN: [
+        ['is', 'is'],
+        ['empty', 'is empty'],
+        ['not_empty', 'is not empty'],
+    ],
+}
+
+function blankFor(column) {
+    return {
+        column: column.name,
+        op: OPS[column.dataType][0][0],
+        value: column.dataType === 'BOOLEAN' ? 'true' : '',
+        value2: '',
+    }
+}
+
+// A filter only counts once it is complete, so half-typed filters never hide your data
+function isActive(f) {
+    if (!f.column) return false
+    if (f.op === 'empty' || f.op === 'not_empty') return true
+    if (f.op === 'range') return f.value !== '' || f.value2 !== ''
+    return f.value !== ''
+}
+
+function FilterRow({ filter, columns, onChange, onRemove }) {
+    const col = columns.find((c) => c.name === filter.column)
+    const type = col ? col.dataType : 'TEXT'
+    const ops = OPS[type] || OPS.TEXT
+
+    const changeColumn = (name) => {
+        const next = columns.find((c) => c.name === name)
+        if (next) onChange(blankFor(next))
+    }
+
+    const changeOp = (op) => onChange({ op, value: op === 'is' ? 'true' : '', value2: '' })
+
+    let inputs = null
+    if (filter.op === 'range') {
+        const kind = type === 'DATE' ? 'date' : 'number'
+        inputs = (
+            <>
+                <input
+                    type={kind}
+                    step="any"
+                    placeholder={type === 'DATE' ? 'From' : 'Min'}
+                    value={filter.value}
+                    onChange={(e) => onChange({ value: e.target.value })}
+                />
+                <span className="muted">to</span>
+                <input
+                    type={kind}
+                    step="any"
+                    placeholder={type === 'DATE' ? 'To' : 'Max'}
+                    value={filter.value2}
+                    onChange={(e) => onChange({ value2: e.target.value })}
+                />
+            </>
+        )
+    } else if (filter.op === 'is') {
+        inputs = (
+            <select value={filter.value} onChange={(e) => onChange({ value: e.target.value })}>
+                <option value="true">true</option>
+                <option value="false">false</option>
+            </select>
+        )
+    } else if (filter.op !== 'empty' && filter.op !== 'not_empty') {
+        inputs = (
+            <input
+                placeholder="Value"
+                value={filter.value}
+                onChange={(e) => onChange({ value: e.target.value })}
+            />
+        )
+    }
+
+    return (
+        <div className="filter-row">
+            <select value={filter.column} onChange={(e) => changeColumn(e.target.value)}>
+                {columns.map((c) => (
+                    <option key={c.id} value={c.name}>{c.name}</option>
+                ))}
+            </select>
+            <select value={filter.op} onChange={(e) => changeOp(e.target.value)}>
+                {ops.map(([value, label]) => (
+                    <option key={value} value={value}>{label}</option>
+                ))}
+            </select>
+            {inputs}
+            <button className="icon" title="Remove filter" onClick={onRemove}>✕</button>
         </div>
     )
 }
@@ -178,6 +308,33 @@ function DatasetView({ dataset, onChanged, setError }) {
 
     const term = query.trim()
 
+    const nextFilterId = useRef(1)
+    const [filters, setFilters] = useState([])
+    const activeFilters = filters
+        .filter(isActive)
+        .map(({ column, op, value, value2 }) => ({ column, op, value, value2 }))
+    // a string, so the search below only re-runs when the filters really change
+    const filterKey = JSON.stringify(activeFilters)
+    const searching = term !== '' || activeFilters.length > 0
+
+    const addFilter = () => {
+        if (columns.length === 0) return
+        const fid = nextFilterId.current++
+        setFilters((f) => [...f, { id: fid, ...blankFor(columns[0]) }])
+    }
+    const updateFilter = (fid, patch) => {
+        setPage(0)
+        setFilters((fs) => fs.map((f) => (f.id === fid ? { ...f, ...patch } : f)))
+    }
+    const removeFilter = (fid) => {
+        setPage(0)
+        setFilters((fs) => fs.filter((f) => f.id !== fid))
+    }
+    const clearFilters = () => {
+        setPage(0)
+        setFilters([])
+    }
+
     const refresh = () => {
         setVersion((v) => v + 1)
         onChanged()
@@ -199,16 +356,16 @@ function DatasetView({ dataset, onChanged, setError }) {
 
     useEffect(() => {
         const timer = setTimeout(() => {
-            const params = new URLSearchParams()
-            if (term) params.set('q', term)
-            if (term && searchColumn) params.set('column', searchColumn)
-            if (sort.column) {
-                params.set('sort', sort.column)
-                params.set('dir', sort.dir)
+            const body = {
+                q: term,
+                column: term && searchColumn ? searchColumn : null,
+                sort: sort.column || null,
+                dir: sort.dir,
+                page,
+                size: pageSize,
+                filters: JSON.parse(filterKey),
             }
-            params.set('page', page)
-            params.set('size', pageSize)
-            api(`/datasets/${id}/records?${params}`)
+            api(`/datasets/${id}/records/search`, { method: 'POST', body: JSON.stringify(body) })
                 .then((r) => {
                     const last = Math.max(0, Math.ceil(r.total / pageSize) - 1)
                     if (page > last) {
@@ -222,7 +379,7 @@ function DatasetView({ dataset, onChanged, setError }) {
                 .catch((e) => setError(e.message))
         }, 250)
         return () => clearTimeout(timer)
-    }, [id, term, searchColumn, sort, page, pageSize, version, setError])
+    }, [id, term, searchColumn, sort, page, pageSize, version, filterKey, setError])
 
     // ----- datasets -----
     const renameDataset = () =>
@@ -245,6 +402,7 @@ function DatasetView({ dataset, onChanged, setError }) {
         if (searchColumn === name) setSearchColumn('')
         if (sort.column === name) setSort({ column: '', dir: 'asc' })
         setHidden((h) => h.filter((n) => n !== name))
+        setFilters((f) => f.filter((x) => x.column !== name))
     }
 
     const addColumn = (e) => {
@@ -278,6 +436,7 @@ function DatasetView({ dataset, onChanged, setError }) {
                 method: 'PUT',
                 body: JSON.stringify({ name: c.name, dataType }),
             })
+            setFilters((f) => f.filter((x) => x.column !== c.name))
             refresh()
         })
 
@@ -442,8 +601,34 @@ function DatasetView({ dataset, onChanged, setError }) {
                         ))}
                     </select>
                 </div>
+
+                <div className="filters">
+                    <div className="toolbar">
+                        <button className="secondary" onClick={addFilter} disabled={columns.length === 0}>
+                            + Add filter
+                        </button>
+                        {filters.length > 0 && (
+                            <button className="secondary" onClick={clearFilters}>Clear all filters</button>
+                        )}
+                        {activeFilters.length > 0 && (
+                            <span className="muted">
+                                {activeFilters.length} filter{activeFilters.length === 1 ? '' : 's'} applied
+                            </span>
+                        )}
+                    </div>
+                    {filters.map((f) => (
+                        <FilterRow
+                            key={f.id}
+                            filter={f}
+                            columns={columns}
+                            onChange={(patch) => updateFilter(f.id, patch)}
+                            onRemove={() => removeFilter(f.id)}
+                        />
+                    ))}
+                </div>
+
                 <p className="muted">
-                    {term
+                    {searching
                         ? `${total} matching record${total === 1 ? '' : 's'}`
                         : `${total} record${total === 1 ? '' : 's'}`}
                 </p>
@@ -541,7 +726,7 @@ function DatasetView({ dataset, onChanged, setError }) {
                                 </tbody>
                             </table>
                             {records.length === 0 && editing === null && (
-                                <p className="muted pad">{term ? 'No matching records.' : 'No records yet.'}</p>
+                                <p className="muted pad">{searching ? 'No matching records.' : 'No records yet.'}</p>
                             )}
                         </div>
 

@@ -21,4 +21,11 @@ public final class Dtos {
     public record RecordRequest(Map<String, Object> data) {}
 
     public record SearchResult(long total, List<RecordDto> records) {}
+
+    /** One filter line: op is contains, equals, starts_with, range, is, empty or not_empty. */
+    public record FilterSpec(String column, String op, String value, String value2) {}
+
+    /** Everything the table can ask for in one request. */
+    public record RecordQuery(String q, String column, String sort, String dir,
+                              Integer page, Integer size, List<FilterSpec> filters) {}
 }

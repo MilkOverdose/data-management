@@ -19,6 +19,10 @@ public interface DataRecordRepository extends JpaRepository<DataRecord, Long> {
     @Query(value = "SELECT * FROM data_record WHERE dataset_id = :did ORDER BY id", nativeQuery = true)
     List<DataRecord> findAllInDataset(@Param("did") Long did);
 
+    /** Keyset paging: the next batch of records with id greater than {@code after}. */
+    @Query(value = "SELECT * FROM data_record WHERE dataset_id = :did AND id > :after ORDER BY id LIMIT :lim", nativeQuery = true)
+    List<DataRecord> findBatchAfter(@Param("did") Long did, @Param("after") long after, @Param("lim") int lim);
+
     @Query(value = "SELECT * FROM data_record WHERE dataset_id = :did ORDER BY id LIMIT 500", nativeQuery = true)
     List<DataRecord> findFirstPage(@Param("did") Long did);
 
